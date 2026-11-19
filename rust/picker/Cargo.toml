@@ -1,0 +1,13 @@
+[package]
+name = "picker"
+version = "0.0.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mpc-sample-sdk = { git = "https://github.com/ioma8/mpc-sample-sdk", tag = "v0.1.8" }
+
+[profile.release]
+panic = "abort"
