@@ -28,6 +28,9 @@ use std::sync::Arc;
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 
+pub mod analyze;
+pub mod pv;
+
 /// FFT length used by the model.
 pub const NFFT: usize = 4096;
 /// Hop length used by the model.

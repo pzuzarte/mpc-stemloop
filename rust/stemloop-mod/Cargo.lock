@@ -191,6 +191,7 @@ name = "stemloop-mod"
 version = "0.1.0"
 dependencies = [
  "mpc-sample-sdk",
+ "mpc-stemloop-dsp",
  "mpc-stemloop-engine",
 ]
 
