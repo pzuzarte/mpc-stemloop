@@ -38,6 +38,84 @@ type SetName = unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int;
 type CreatePort = unsafe extern "C" fn(*mut c_void, *const c_char, c_uint, c_uint) -> c_int;
 type ConnectFrom = unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int) -> c_int;
 type EventInput = unsafe extern "C" fn(*mut c_void, *mut *mut u8) -> c_int;
+type InfoMalloc = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
+type InfoSetInt = unsafe extern "C" fn(*mut c_void, c_int);
+type InfoGetInt = unsafe extern "C" fn(*const c_void) -> c_int;
+type InfoGetName = unsafe extern "C" fn(*const c_void) -> *const c_char;
+type QueryNext = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+
+/// The text of a C string ALSA returned, or "".
+fn text(pointer: *const c_char) -> String {
+    if pointer.is_null() {
+        return String::new();
+    }
+    // SAFETY: ALSA returns a NUL-terminated name it owns.
+    unsafe { CStr::from_ptr(pointer) }.to_string_lossy().into_owned()
+}
+
+/// Whether a client is one whose MIDI we want: the USB and DIN inputs, not the
+/// pads and knobs or the system clients.
+fn wanted(name: &str) -> bool {
+    !name.contains("System") && !name.contains("Control Surface") && !name.contains("Midi Through")
+}
+
+/// The MIDI inputs, found through ALSA's own client list: kernel clients we
+/// want, and their ports that can be read and subscribed to.
+///
+/// # Safety
+///
+/// `library` is libasound and `seq` an open handle on it.
+unsafe fn sources_from_alsa(library: *mut c_void, seq: *mut c_void) -> Vec<(c_int, c_int)> {
+    let mut found = Vec::new();
+    // SAFETY: the ALSA functions' real signatures.
+    let names = unsafe {
+        (
+            symbol::<InfoMalloc>(library, c"snd_seq_client_info_malloc"),
+            symbol::<InfoSetInt>(library, c"snd_seq_client_info_set_client"),
+            symbol::<QueryNext>(library, c"snd_seq_query_next_client"),
+            symbol::<InfoGetInt>(library, c"snd_seq_client_info_get_client"),
+            symbol::<InfoGetInt>(library, c"snd_seq_client_info_get_type"),
+            symbol::<InfoGetName>(library, c"snd_seq_client_info_get_name"),
+            symbol::<InfoMalloc>(library, c"snd_seq_port_info_malloc"),
+            symbol::<InfoSetInt>(library, c"snd_seq_port_info_set_client"),
+            symbol::<InfoSetInt>(library, c"snd_seq_port_info_set_port"),
+            symbol::<QueryNext>(library, c"snd_seq_query_next_port"),
+            symbol::<InfoGetInt>(library, c"snd_seq_port_info_get_port"),
+            symbol::<InfoGetInt>(library, c"snd_seq_port_info_get_capability"),
+        )
+    };
+    let (
+        Some(client_malloc), Some(client_set), Some(next_client), Some(client_get), Some(client_type), Some(client_name),
+        Some(port_malloc), Some(port_set_client), Some(port_set_port), Some(next_port), Some(port_get), Some(port_caps),
+    ) = names
+    else {
+        return found;
+    };
+    let (mut client, mut port): (*mut c_void, *mut c_void) = (core::ptr::null_mut(), core::ptr::null_mut());
+    // SAFETY: ALSA's own calls on its own objects (leaked once; this runs once).
+    unsafe {
+        if client_malloc(&mut client) < 0 || port_malloc(&mut port) < 0 || client.is_null() || port.is_null() {
+            return found;
+        }
+        client_set(client, -1);
+        while next_client(seq, client) >= 0 {
+            let number = client_get(client);
+            let name = text(client_name(client));
+            let kind = client_type(client);
+            port_set_client(port, number);
+            port_set_port(port, -1);
+            while next_port(seq, port) >= 0 {
+                let index = port_get(port);
+                let caps = port_caps(port) as c_uint;
+                // Kernel client (2), readable (1) and subscribable for reading (1 << 5).
+                if kind == 2 && wanted(&name) && caps & 1 != 0 && caps & (1 << 5) != 0 {
+                    found.push((number, index));
+                }
+            }
+        }
+    }
+    found
+}
 
 /// Look up one ALSA function.
 ///
@@ -62,11 +140,7 @@ fn sources() -> Vec<(c_int, c_int)> {
         if let Some(rest) = line.strip_prefix("Client ") {
             let number = rest.split(':').next().unwrap_or("").trim();
             let name = rest.split('"').nth(1).unwrap_or("");
-            let wanted = rest.contains("[Kernel")
-                && !name.contains("System")
-                && !name.contains("Control Surface")
-                && !name.contains("Midi Through");
-            client = if wanted { number.parse().ok() } else { None };
+            client = if rest.contains("[Kernel") && wanted(name) { number.parse().ok() } else { None };
         } else if let (Some(number), Some(rest)) = (client, line.trim_start().strip_prefix("Port ")) {
             //   Port   0 : "f_midi" (RWeX) [In/Out]
             let port = rest.split(':').next().unwrap_or("").trim().parse().unwrap_or(0);
@@ -120,7 +194,15 @@ fn listen() {
     if port < 0 {
         return;
     }
-    for (client, source) in sources() {
+    // The inputs from ALSA's client list, plus any only /proc lists.
+    // SAFETY: `seq` is open on `library`.
+    let mut all = unsafe { sources_from_alsa(library, seq) };
+    for source in sources() {
+        if !all.contains(&source) {
+            all.push(source);
+        }
+    }
+    for (client, source) in all {
         // SAFETY: as above.
         let _ = unsafe { connect_from(seq, port, client, source) };
     }
