@@ -36,8 +36,14 @@ const CHOICE_FILE: &str = "/data/picker_choice.txt";
 const LOG_FILE: &str = "/data/picker.txt";
 /// Countdown before auto-selecting the default, in ms.
 const COUNTDOWN_MS: i64 = 6000;
+/// Left by StemLoop's "Switch Mod...": the picker was asked for, so it waits for a
+/// choice instead of counting down.
+const WANTED_FILE: &str = "/run/picker-wanted";
 /// DATA / encoder-push key code.
 const KEY_DATA: u32 = 0x6f;
+/// Sentinel "file" for the "boot stock, no mod" menu entry. picker-select.sh
+/// clears LD_PRELOAD (not even the picker) for this one.
+const NONE_SENTINEL: &str = "__none__";
 
 /// One shared picker state (driven from the app's UI thread; a Mutex keeps it
 /// sound and simple).
@@ -52,6 +58,10 @@ struct State {
     inited: bool,
     /// Whether a mod has been handed off to (picker goes passive).
     handed_off: bool,
+    /// Objects the encoder hook was called for that aren't the encoder.
+    not_encoders: Vec<usize>,
+    /// Opened from "Switch Mod...": wait for a choice, no countdown.
+    waiting: bool,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -60,10 +70,15 @@ static STATE: Mutex<State> = Mutex::new(State {
     deadline: 0,
     inited: false,
     handed_off: false,
+    not_encoders: Vec::new(),
+    waiting: false,
 });
 
 fn log(line: &str) {
-    let _ = std::fs::write(LOG_FILE, line);
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(LOG_FILE) {
+        let _ = file.write_all(line.as_bytes());
+    }
 }
 
 /// A friendly label for a mod file name.
@@ -100,13 +115,23 @@ impl State {
     /// Scan + load the last choice; start the countdown. Runs on the first paint.
     fn init(&mut self) {
         self.inited = true;
-        self.mods = scan_mods();
+        // The "boot stock" entry is always first, then the scanned mods.
+        let mut mods = vec![("None (stock)".to_string(), NONE_SENTINEL.to_string())];
+        mods.extend(scan_mods());
+        self.mods = mods;
+        // Fresh card (no saved choice) defaults to the first real mod, not stock,
+        // so the card is useful out of the box. A persisted choice (incl. "None")
+        // overrides this.
+        // StemLoop when it's on the card, else the first real mod.
+        self.index = self.mods.iter().position(|(_, f)| f.to_ascii_lowercase().contains("stemloop"))
+            .unwrap_or(usize::from(self.mods.len() > 1));
         if let Ok(last) = std::fs::read_to_string(CHOICE_FILE) {
             let last = last.trim();
             if let Some(i) = self.mods.iter().position(|(_, f)| f == last) {
                 self.index = i;
             }
         }
+        self.waiting = std::path::Path::new(WANTED_FILE).exists();
         self.deadline = clock::now_ms() + COUNTDOWN_MS;
         log(&format!(
             "picker init: {} mod(s) in {MODS_DIR}, default idx {}\n",
@@ -123,14 +148,20 @@ impl State {
         }
         let (label, file) = self.mods[self.index.min(self.mods.len() - 1)].clone();
         let _ = std::fs::write(CHOICE_FILE, &file);
+        let _ = std::fs::remove_file(WANTED_FILE);
         self.handed_off = true;
-        let so = format!("{MODS_DIR}/{file}");
-        log(&format!("picker handoff {label} ({file}): preload {so} + restart ac50\n"));
+        // "None" -> clear LD_PRELOAD (boot stock); a mod -> preload its .so.
+        let arg = if file == NONE_SENTINEL {
+            "none".to_string()
+        } else {
+            format!("{MODS_DIR}/{file}")
+        };
+        log(&format!("picker handoff {label} ({file}): arg={arg} + restart ac50\n"));
         // setsid so the helper survives the ac50 restart that kills this process.
         let _ = std::process::Command::new("setsid")
             .arg("sh")
             .arg(SELECT_SH)
-            .arg(&so)
+            .arg(&arg)
             .spawn();
     }
 }
@@ -151,11 +182,16 @@ impl Mod for Picker {
             st.init();
         }
         let now = clock::now_ms();
-        if now >= st.deadline {
+        if !st.waiting && now >= st.deadline {
             st.handoff();
             return;
         }
         let remaining = ((st.deadline - now) / 1000) + 1;
+        let hint = if st.waiting {
+            "turn: choose   DATA/pad: load".to_string()
+        } else {
+            format!("turn: choose   DATA/pad: load   ({remaining}s)")
+        };
 
         let g = *graphics;
         g.colour(0xff10_1014);
@@ -164,7 +200,7 @@ impl Mod for Picker {
         g.text("SELECT MOD", 32, 22, 256, 16, 13.0);
         g.colour(0xff80_8088);
         g.text(
-            &format!("turn: choose   DATA/pad: load   ({remaining}s)"),
+            &hint,
             32,
             41,
             256,
@@ -194,6 +230,19 @@ impl Mod for Picker {
     fn on_encoder(&mut self, event: EncoderEvent) -> EncoderFlow {
         if let Ok(mut st) = STATE.lock() {
             if st.handed_off || st.mods.is_empty() {
+                return EncoderFlow::Forward;
+            }
+            // While the app loads a project, the encoder hook is also called for each
+            // object it builds, 8 times with 0..7 -- not turns. These moved the choice
+            // off the default and kept restarting the countdown. A real turn never
+            // reads 0, so an object that sends a 0 is ignored from then on.
+            if event.delta == 0 || st.not_encoders.contains(&event.surface) {
+                if event.delta == 0 && !st.not_encoders.contains(&event.surface) {
+                    st.not_encoders.push(event.surface);
+                }
+                // They come while the app is still loading, behind its loading screen,
+                // so the countdown waits until they stop and the menu can be seen.
+                st.deadline = clock::now_ms() + COUNTDOWN_MS;
                 return EncoderFlow::Forward;
             }
             let n = st.mods.len();

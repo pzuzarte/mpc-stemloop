@@ -21,6 +21,8 @@
 
 #![deny(clippy::panic, clippy::todo, clippy::unimplemented)]
 
+mod live;
+
 use std::sync::Mutex;
 
 use core::ffi::CStr;
@@ -71,10 +73,11 @@ enum Tool {
     Pitch,
     Stretch,
     Reloop,
+    Mods,
 }
 
 /// The menu entries: a tool and its label.
-const TOOLS: [(Tool, &str); 8] = [
+const TOOLS: [(Tool, &str); 9] = [
     (Tool::Split, "Stem Split"),
     (Tool::Chop, "Auto-Chop"),
     (Tool::Analyze, "BPM + Key"),
@@ -83,6 +86,7 @@ const TOOLS: [(Tool, &str); 8] = [
     (Tool::Pitch, "Pitch"),
     (Tool::Stretch, "Time Stretch"),
     (Tool::Reloop, "Reloop"),
+    (Tool::Mods, "Switch Mod..."),
 ];
 
 /// Pitch range the Pitch tool allows, in semitones.
@@ -113,6 +117,8 @@ const LOOP_FLAG: usize = 0x738;
 
 /// A short on-screen notice (text, deadline-ms); drawn in `on_paint`.
 static NOTICE: Mutex<(String, i64)> = Mutex::new((String::new(), 0));
+/// Objects the encoder hook was called for that aren't the encoder (see on_encoder).
+static NOT_ENCODERS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// The raw bytes of the trigger button event, captured for a later replay: both
 /// the split's chop-exit and the auto-chop's chop-enter replay CHOP with these.
@@ -255,6 +261,23 @@ fn draw_menu(g: draw::Graphics, index: usize) {
         }
         g.text(label, 48, y, 224, 14, 11.0);
     }
+}
+
+/// The picker card boots straight into StemLoop when it's the last choice, so the mod
+/// menu is reached from here: restart the app into the picker (staged by autorun.sh).
+fn switch_mod() {
+    const PICKER: &str = "/run/picker.so";
+    const SELECT_SH: &str = "/run/picker-select.sh";
+    if !std::path::Path::new(PICKER).exists() || !std::path::Path::new(SELECT_SH).exists() {
+        notice("no mod picker on this card");
+        return;
+    }
+    notice("opening the mod picker...");
+    draw::repaint_painted();
+    // setsid so the helper outlives the app restart it causes.
+    // Asked for, so the picker waits for a choice instead of counting down.
+    let _ = std::fs::write("/run/picker-wanted", b"1");
+    let _ = std::process::Command::new("setsid").arg("sh").arg(SELECT_SH).arg(PICKER).spawn();
 }
 
 /// Draw the Fit Loop wizard: a window bar plus the current step's value.
@@ -895,6 +918,7 @@ impl StemLoop {
             Some(Tool::Pitch) => self.open_pv(screen, PvKind::Pitch),
             Some(Tool::Stretch) => self.open_pv(screen, PvKind::Stretch),
             Some(Tool::Reloop) => self.run_reloop(screen),
+            Some(Tool::Mods) => switch_mod(),
             None => {}
         }
     }
@@ -1212,6 +1236,11 @@ fn finish_ok(job: &RenderJob, screen: usize) -> bool {
 }
 
 impl Mod for StemLoop {
+    fn on_start(&mut self) {
+        // Lets MPC Grid turn pad knobs live while it plays. See live.rs.
+        live::start();
+    }
+
     fn on_button(&mut self, event: ButtonEvent) -> ButtonFlow {
         // Any key press dismisses a lingering notice (e.g. the startup banner),
         // so it can always be cleared by hand, not only by its timeout.
@@ -1273,6 +1302,17 @@ impl Mod for StemLoop {
     }
 
     fn on_encoder(&mut self, event: EncoderEvent) -> EncoderFlow {
+        // While a project loads, the app calls the encoder hook for each object it
+        // builds, 8 times with 0..7 -- not turns. A real turn never reads 0, so an
+        // object that sends a 0 is passed straight on from then on.
+        if let Ok(mut fake) = NOT_ENCODERS.lock() {
+            if event.delta == 0 || fake.contains(&event.surface) {
+                if event.delta == 0 && !fake.contains(&event.surface) && fake.len() < 4096 {
+                    fake.push(event.surface);
+                }
+                return EncoderFlow::Forward;
+            }
+        }
         if self.reloop.is_some() {
             self.reloop_encoder(event.delta);
             return EncoderFlow::Consume;
